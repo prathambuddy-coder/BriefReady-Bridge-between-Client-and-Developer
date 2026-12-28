@@ -37,7 +37,7 @@ from app.services.rag_help import (  # noqa: E402
 
 def _build_client(tmp_path: Path) -> TestClient:
     rate_limiter.reset()
-    test_settings = Settings(auth_db_path=tmp_path / "test_phase5.db")
+    test_settings = Settings(auth_db_path=tmp_path / "test_phase5.db", database_url="")
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: test_settings
     return TestClient(app)

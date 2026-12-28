@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: briefready-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements-render.txt
+    startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health/live
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: LLM_PROVIDER
+        value: adaption
+      - key: ADAPTION_BASE_URL
+        value: https://api.prod.adaptionlabs.ai/api/v1
+      - key: ADAPTION_API_KEY
+        sync: false
+      - key: ADAPTION_MODEL
+        sync: false
+      - key: ADAPTION_RAG_MODEL
+        sync: false
+      - key: RAG_EMBED_MODE
+        value: tfidf
+      - key: DATABASE_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

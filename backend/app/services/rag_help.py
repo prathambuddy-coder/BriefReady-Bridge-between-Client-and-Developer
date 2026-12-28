@@ -95,6 +95,61 @@ class MiniLMEmbedder:
         return np.asarray(vectors, dtype=np.float32)
 
 
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "how", "i", "in", "is", "it", "me", "my", "of", "on",
+    "or", "the", "this", "to", "what", "when", "where", "which", "why",
+    "will", "with", "you", "your",
+})
+
+
+class TfidfEmbedder:
+    """Lightweight pure-NumPy TF-IDF embedder (<5 MB RAM) for Render/low-memory hosting."""
+
+    def __init__(self, corpus_texts: list[str]) -> None:
+        self._vocab: dict[str, int] = {}
+        doc_freq: dict[str, int] = {}
+        n_docs = max(1, len(corpus_texts))
+
+        for doc in corpus_texts:
+            seen = set(self._tokenize(doc))
+            for tok in seen:
+                doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+        for idx, tok in enumerate(sorted(doc_freq)):
+            self._vocab[tok] = idx
+
+        self._idf = np.ones(len(self._vocab), dtype=np.float32)
+        for tok, idx in self._vocab.items():
+            df = doc_freq[tok]
+            self._idf[idx] = float(np.log((n_docs + 1.0) / (df + 1.0)) + 1.0)
+
+    @staticmethod
+    def _tokenize(text: str) -> list[str]:
+        raw_tokens = re.findall(r"[a-z0-9]{2,}", text.lower())
+        tokens: list[str] = []
+        for tok in raw_tokens:
+            if tok in _STOPWORDS:
+                continue
+            if len(tok) > 4 and tok.endswith("s"):
+                tok = tok[:-1]
+            tokens.append(tok)
+        return tokens
+
+    def encode(self, texts: list[str]) -> np.ndarray:
+        dim = max(1, len(self._vocab))
+        matrix = np.zeros((len(texts), dim), dtype=np.float32)
+        for row_idx, text in enumerate(texts):
+            counts: dict[int, int] = {}
+            for tok in self._tokenize(text):
+                col_idx = self._vocab.get(tok)
+                if col_idx is not None:
+                    counts[col_idx] = counts.get(col_idx, 0) + 1
+            for col_idx, tf in counts.items():
+                matrix[row_idx, col_idx] = (1.0 + float(np.log(tf))) * float(self._idf[col_idx])
+        return matrix
+
+
 def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms = np.where(norms == 0, 1.0, norms)
@@ -196,11 +251,27 @@ class HelpIndex:
 
 
 @lru_cache(maxsize=4)
-def get_cached_help_index(docs_dir_str: str, embed_model: str) -> HelpIndex:
-    """Cache index across requests so embedding computation runs once per process."""
+def get_cached_help_index(
+    docs_dir_str: str,
+    embed_model: str,
+    embed_mode: str = "auto",
+) -> HelpIndex:
+    """Cache index across requests; selects MiniLM locally or TF-IDF when memory-constrained."""
     chunks = load_help_chunks(Path(docs_dir_str))
-    embedder = MiniLMEmbedder(model_name=embed_model)
-    logger.info("Initialized RAG HelpIndex chunks=%d model=%s", len(chunks), embed_model)
+    mode = embed_mode.strip().lower()
+    embedder: TextEmbedder
+    if mode == "tfidf":
+        embedder = TfidfEmbedder([c.content for c in chunks])
+        logger.info("Initialized lightweight TF-IDF HelpIndex chunks=%d", len(chunks))
+    else:
+        try:
+            embedder = MiniLMEmbedder(model_name=embed_model)
+            logger.info("Initialized MiniLM HelpIndex chunks=%d model=%s", len(chunks), embed_model)
+        except Exception as exc:
+            if mode == "minilm":
+                raise
+            logger.warning("MiniLM unavailable (%s); falling back to TF-IDF HelpIndex.", type(exc).__name__)
+            embedder = TfidfEmbedder([c.content for c in chunks])
     return HelpIndex(chunks=chunks, embedder=embedder)
 
 
@@ -317,9 +388,88 @@ async def _synthesize_with_ollama(
         resp = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
         if resp.status_code != 200:
             return None
-        content = resp.json().get("message", {}).get("content", "").strip()
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        message = data.get("message")
+        if not isinstance(message, dict):
+            return None
+        raw_content = message.get("content")
+        if not isinstance(raw_content, str):
+            return None
+        content = raw_content.strip()
         return content or None
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
+        return None
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def _synthesize_with_adaption(
+    *,
+    question: str,
+    current_view: str | None,
+    hits: list[tuple[HelpChunk, float]],
+    settings: Settings,
+    http_client: httpx.AsyncClient | None = None,
+    brief_context: HelpBriefContext | None = None,
+) -> str | None:
+    """Synthesize a short grounded answer via Adaption Labs chat completions API."""
+    if not settings.adaption_api_key:
+        return None
+
+    context_blocks = "\n\n".join(f"[{chunk.source}]\n{chunk.content}" for chunk, _score in hits)
+    snapshot_text = _format_brief_context(brief_context)
+    snapshot_block = (
+        f"\n\nACTIVE BRIEF SNAPSHOT (READ-ONLY):\n{snapshot_text}" if snapshot_text else ""
+    )
+    user_prompt = (
+        f"CURRENT UI VIEW: {current_view or 'workspace'}\n"
+        f"USER QUESTION: {question}\n\n"
+        f"RETRIEVED DOCUMENTATION:\n{context_blocks}"
+        f"{snapshot_block}"
+    )
+
+    payload = {
+        "model": settings.adaption_rag_model,
+        "temperature": 0.1,
+        "max_tokens": 240,
+        "messages": [
+            {"role": "system", "content": RAG_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    owns_client = http_client is None
+    timeout_cfg = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
+    client = http_client or httpx.AsyncClient(timeout=timeout_cfg)
+    try:
+        resp = await client.post(
+            f"{settings.adaption_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {settings.adaption_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return None
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            return None
+        raw_content = message.get("content")
+        if not isinstance(raw_content, str):
+            return None
+        content = raw_content.strip()
+        return content or None
+    except (httpx.HTTPError, ValueError):
         return None
     finally:
         if owns_client:
@@ -337,6 +487,9 @@ async def answer_help_question(
     brief_context: HelpBriefContext | None = None,
 ) -> HelpResponse:
     """Retrieve matching docs via FAISS/NumPy and produce a strictly grounded HelpResponse."""
+    use_adaption = settings.llm_provider == "adaption"
+    active_rag_model = settings.adaption_rag_model if use_adaption else settings.rag_ollama_model
+
     cleaned_q = question.strip()
     if _GREETING_PATTERN.match(cleaned_q):
         logger.info("Help greeting matched cleanly")
@@ -344,19 +497,28 @@ async def answer_help_question(
             mode="rag_live",
             answer=GREETING_ANSWER,
             grounded=True,
-            model_used=settings.rag_ollama_model,
+            model_used=active_rag_model,
             sources=["12-about-help-assistant.md — Purpose and Grounding Rules"],
             refusal_reason=None,
         )
 
-    active_index = index or get_cached_help_index(str(settings.rag_docs_dir), settings.rag_embed_model)
+    active_index = index or get_cached_help_index(
+        str(settings.rag_docs_dir),
+        settings.rag_embed_model,
+        settings.rag_embed_mode,
+    )
     hits = active_index.search(cleaned_q, top_k=settings.rag_top_k)
 
+    min_sim = (
+        min(settings.rag_min_similarity, 0.22)
+        if isinstance(active_index.embedder, TfidfEmbedder)
+        else settings.rag_min_similarity
+    )
     has_active_brief_intent = bool(brief_context is not None and _BRIEF_INTENT_PATTERN.search(cleaned_q))
 
-    if (not hits or hits[0][1] < settings.rag_min_similarity) and not has_active_brief_intent:
+    if (not hits or hits[0][1] < min_sim) and not has_active_brief_intent:
         top_score = hits[0][1] if hits else 0.0
-        logger.info("Help query refused top_score=%.3f threshold=%.3f", top_score, settings.rag_min_similarity)
+        logger.info("Help query refused top_score=%.3f threshold=%.3f", top_score, min_sim)
         return HelpResponse(
             mode="rag_live",
             answer=REFUSAL_ANSWER,
@@ -365,7 +527,8 @@ async def answer_help_question(
             refusal_reason="insufficient_documentation_match",
         )
 
-    relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= max(settings.rag_min_similarity - 0.08, 0.20)]
+    hit_floor = max(min_sim - 0.08, 0.08 if isinstance(active_index.embedder, TfidfEmbedder) else 0.20)
+    relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= hit_floor]
     if not relevant_hits and hits:
         relevant_hits = [hits[0]]
 
@@ -376,7 +539,8 @@ async def answer_help_question(
     answer_text: str | None = None
     used_model: str | None = None
     if use_llm:
-        synthesized = await _synthesize_with_ollama(
+        synthesizer = _synthesize_with_adaption if use_adaption else _synthesize_with_ollama
+        synthesized = await synthesizer(
             question=question,
             current_view=current_view,
             hits=relevant_hits,
@@ -390,12 +554,12 @@ async def answer_help_question(
                     mode="rag_live",
                     answer=REFUSAL_ANSWER,
                     grounded=False,
-                    model_used=settings.rag_ollama_model,
+                    model_used=active_rag_model,
                     sources=[],
                     refusal_reason="model_verified_not_covered",
                 )
             answer_text = synthesized
-            used_model = settings.rag_ollama_model
+            used_model = active_rag_model
 
     if not answer_text:
         answer_text = _extractive_fallback(

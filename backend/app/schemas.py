@@ -138,7 +138,7 @@ class ClientQuestion(BaseModel):
 class BriefAnalysisResponse(BaseModel):
     """Validated top-level response returned by POST /api/analyze."""
 
-    mode: Literal["phase1_stub", "ollama_live"]
+    mode: Literal["phase1_stub", "ollama_live", "cloud_api"]
     model_used: str
     original_request: str
     confirmed_items: list[ConfirmedItem]
@@ -187,12 +187,12 @@ class HelpResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Service and local Ollama readiness status returned by GET /api/health."""
+    """Service and LLM provider readiness status returned by GET /api/health."""
 
     status: Literal["ok"]
     service: str
     version: str
-    llm_mode: Literal["local_ollama"]
+    llm_mode: Literal["local_ollama", "adaption_api"]
     ollama_base_url: str
     ollama_model: str
     rag_ollama_model: str = "llama3.2:3b"

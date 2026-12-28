@@ -1,7 +1,7 @@
 """Programmatic quote substring verifier and zero-hallucination guardrails."""
 
 import re
-from typing import Iterable
+from typing import Iterable, Literal
 from pydantic import BaseModel, Field
 
 from ..schemas import (
@@ -236,6 +236,7 @@ def verify_and_build_response(
     raw: RawExtractionOutput,
     original_request: str,
     model_used: str,
+    mode: Literal["ollama_live", "cloud_api"] = "ollama_live",
 ) -> BriefAnalysisResponse:
     """
     Verify LLM extraction against original_request, remove unverified quotes,
@@ -598,7 +599,7 @@ def verify_and_build_response(
         q_obj.id = f"q{i}"
 
     return BriefAnalysisResponse(
-        mode="ollama_live",
+        mode=mode,
         model_used=model_used,
         original_request=original_request,
         confirmed_items=confirmed_items,

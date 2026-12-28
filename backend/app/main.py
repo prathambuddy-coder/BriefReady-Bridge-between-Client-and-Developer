@@ -1,5 +1,6 @@
 """FastAPI entry point with database authentication, analyzer, and RAG help routes."""
 
+import asyncio
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -97,10 +98,10 @@ def enforce_rate_limit(
 
 
 @lru_cache(maxsize=4)
-def _get_auth_db_cached(db_path_str: str) -> AuthDatabase:
+def _get_auth_db_cached(db_path_str: str, database_url: str) -> AuthDatabase:
     from pathlib import Path
 
-    return AuthDatabase(Path(db_path_str))
+    return AuthDatabase(db_path=Path(db_path_str), database_url=database_url)
 
 
 def _safe_filename(title: str, ext: str) -> str:
@@ -164,7 +165,7 @@ def _is_recent_iso(iso_str: str, days: int = 7) -> bool:
 
 
 def get_auth_db(settings: Settings = Depends(get_settings)) -> AuthDatabase:
-    return _get_auth_db_cached(str(settings.auth_db_path))
+    return _get_auth_db_cached(str(settings.auth_db_path), settings.database_url)
 
 
 def _to_public_user(user: UserRecord) -> UserPublic:
@@ -197,18 +198,89 @@ def get_current_user(
     return user
 
 
-async def probe_ollama(settings: Settings) -> tuple[bool, list[str]]:
-    """Probe the local Ollama daemon without blocking if it is unavailable."""
+def _extract_probe_models(
+    payload: object,
+    *,
+    list_key: str,
+    id_key: str,
+) -> list[str] | None:
+    """Validate probe JSON shape and extract model identifiers safely."""
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get(list_key)
+    if not isinstance(entries, list):
+        return None
+
+    models: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        model_id = entry.get(id_key)
+        if isinstance(model_id, str) and model_id.strip():
+            models.append(model_id.strip())
+    return models
+
+
+_PROBE_TOTAL_BUDGET_SECONDS = 1.8
+
+
+async def probe_ollama(
+    settings: Settings,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[bool, list[str]]:
+    """Probe the local Ollama daemon within a strict overall wall-clock budget."""
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=0.8, read=1.0, write=0.5, pool=0.5)
+    )
     try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            resp = await client.get(f"{settings.ollama_base_url}/api/tags")
-            if resp.status_code != 200:
-                return False, []
-            payload = resp.json()
-            models = [m.get("name", "") for m in payload.get("models", []) if m.get("name")]
-            return True, models
-    except (httpx.HTTPError, ValueError):
+        resp = await asyncio.wait_for(
+            client.get(f"{settings.ollama_base_url}/api/tags"),
+            timeout=_PROBE_TOTAL_BUDGET_SECONDS,
+        )
+        if resp.status_code != 200:
+            return False, []
+        models = _extract_probe_models(resp.json(), list_key="models", id_key="name")
+        if models is None:
+            return False, []
+        return True, models
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError):
         return False, []
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def probe_adaption(
+    settings: Settings,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify Adaption Labs API connectivity within a strict overall wall-clock budget."""
+    if not settings.adaption_api_key:
+        return False, []
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=0.8, read=1.0, write=0.5, pool=0.5)
+    )
+    try:
+        resp = await asyncio.wait_for(
+            client.get(
+                f"{settings.adaption_base_url}/models",
+                headers={"Authorization": f"Bearer {settings.adaption_api_key}"},
+            ),
+            timeout=_PROBE_TOTAL_BUDGET_SECONDS,
+        )
+        if resp.status_code != 200:
+            return False, []
+        models = _extract_probe_models(resp.json(), list_key="data", id_key="id")
+        if models is None:
+            return False, []
+        return True, models
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError):
+        return False, []
+    finally:
+        if owns_client:
+            await client.aclose()
 
 
 def create_app() -> FastAPI:
@@ -227,12 +299,50 @@ def create_app() -> FastAPI:
         allow_headers=["Content-Type", "Authorization"],
     )
 
+    @app.get("/api/health/live", tags=["system"])
+    def health_liveness(
+        active_settings: Settings = Depends(get_settings),
+    ) -> dict[str, str]:
+        """Fast platform liveness probe that never awaits upstream AI providers."""
+        return {
+            "status": "ok",
+            "service": active_settings.app_name,
+            "version": active_settings.app_version,
+        }
+
     @app.get("/api/health", response_model=HealthResponse, tags=["system"])
     async def health_check(
         active_settings: Settings = Depends(get_settings),
         _db: AuthDatabase = Depends(get_auth_db),
     ) -> HealthResponse:
-        reachable, models = await probe_ollama(active_settings)
+        if active_settings.llm_provider == "adaption":
+            try:
+                reachable, models = await asyncio.wait_for(
+                    probe_adaption(active_settings),
+                    timeout=_PROBE_TOTAL_BUDGET_SECONDS + 0.2,
+                )
+            except asyncio.TimeoutError:
+                reachable, models = False, []
+            logger.info("GET /api/health adaption_reachable=%s model_count=%d", reachable, len(models))
+            return HealthResponse(
+                status="ok",
+                service=active_settings.app_name,
+                version=active_settings.app_version,
+                llm_mode="adaption_api",
+                ollama_base_url=active_settings.adaption_base_url,
+                ollama_model=active_settings.adaption_model,
+                rag_ollama_model=active_settings.adaption_rag_model,
+                ollama_reachable=reachable,
+                available_models=models,
+            )
+
+        try:
+            reachable, models = await asyncio.wait_for(
+                probe_ollama(active_settings),
+                timeout=_PROBE_TOTAL_BUDGET_SECONDS + 0.2,
+            )
+        except asyncio.TimeoutError:
+            reachable, models = False, []
         logger.info("GET /api/health ollama_reachable=%s model_count=%d", reachable, len(models))
         return HealthResponse(
             status="ok",

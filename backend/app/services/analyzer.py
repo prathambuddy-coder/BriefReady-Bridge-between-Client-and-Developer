@@ -234,6 +234,35 @@ async def _release_competing_model(
             pass
 
 
+def _extract_ollama_content(data: object) -> str:
+    """Validate local Ollama chat envelope and return non-empty text content."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object response from Ollama.")
+    message = data.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Malformed Ollama message envelope.")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Empty or invalid message content returned by Ollama.")
+    return content.strip()
+
+
+def _extract_adaption_content(data: object) -> str:
+    """Validate Adaption Labs OpenAI-compatible envelope and return non-empty content."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object response from Adaption Labs API.")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Malformed choices envelope returned by Adaption Labs API.")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Malformed message object returned by Adaption Labs API.")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Empty or invalid message content returned by Adaption Labs API.")
+    return content.strip()
+
+
 async def _call_ollama_once(
     *,
     client: httpx.AsyncClient,
@@ -242,9 +271,10 @@ async def _call_ollama_once(
     retry_reason: str | None = None,
     force_cpu: bool = False,
 ) -> RawExtractionOutput:
+    ctx_size = 4096 if len(request_text) > 2000 else 2560
     options: dict[str, object] = {
         "temperature": 0.1,
-        "num_ctx": 2560,
+        "num_ctx": ctx_size,
         "num_predict": 1100,
         "use_mmap": False,
     }
@@ -306,10 +336,92 @@ async def _call_ollama_once(
             status_code=502,
         )
 
-    data = resp.json()
-    content = data.get("message", {}).get("content", "")
-    if not content:
-        raise ValueError("Empty message content returned by Ollama.")
+    content = _extract_ollama_content(resp.json())
+
+    parsed_dict = json.loads(_extract_json_object(content))
+    if not isinstance(parsed_dict, dict):
+        raise ValueError("Expected top-level JSON object.")
+    return RawExtractionOutput.model_validate(_coerce_compact_payload(parsed_dict))
+
+
+async def _call_adaption_once(
+    *,
+    client: httpx.AsyncClient,
+    settings: Settings,
+    request_text: str,
+    retry_reason: str | None = None,
+    use_json_format: bool = True,
+) -> RawExtractionOutput:
+    if not settings.adaption_api_key:
+        raise AnalyzerError(
+            "Adaption Labs API key is not configured on the server (set ADAPTION_API_KEY).",
+            status_code=503,
+        )
+
+    body: dict[str, object] = {
+        "model": settings.adaption_model,
+        "temperature": 0.1,
+        "max_tokens": 1500,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(request_text, retry_reason)},
+        ],
+    }
+    if use_json_format:
+        body["response_format"] = {"type": "json_object"}
+
+    try:
+        resp = await client.post(
+            f"{settings.adaption_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {settings.adaption_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
+    except httpx.ConnectError as exc:
+        raise AnalyzerError(
+            "Cannot reach the Adaption Labs AI service right now. Please try again shortly.",
+            status_code=503,
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise AnalyzerError(
+            "AI analysis timed out. Please retry or split a very long brief.",
+            status_code=504,
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise AnalyzerError(f"Error communicating with AI service: {exc}", status_code=502) from exc
+
+    if resp.status_code == 400 and use_json_format:
+        return await _call_adaption_once(
+            client=client,
+            settings=settings,
+            request_text=request_text,
+            retry_reason=retry_reason,
+            use_json_format=False,
+        )
+    if resp.status_code in (401, 403):
+        raise AnalyzerError(
+            "Cloud AI authentication failed. Check the configured Adaption API key.",
+            status_code=503,
+        )
+    if resp.status_code in (402, 429):
+        raise AnalyzerError(
+            "Cloud AI rate limit or credit limit reached. Please check Adaption Labs credits.",
+            status_code=503,
+        )
+    if resp.status_code == 404:
+        raise AnalyzerError(
+            f"Configured model '{settings.adaption_model}' was not found on Adaption Labs.",
+            status_code=503,
+        )
+    if resp.status_code != 200:
+        raise AnalyzerError(
+            f"Cloud AI service returned unexpected status {resp.status_code}.",
+            status_code=502,
+        )
+
+    content = _extract_adaption_content(resp.json())
 
     parsed_dict = json.loads(_extract_json_object(content))
     if not isinstance(parsed_dict, dict):
@@ -323,11 +435,13 @@ async def analyze_client_request(
     settings: Settings,
     http_client: httpx.AsyncClient | None = None,
 ) -> BriefAnalysisResponse:
-    """Run local Ollama structured extraction, retry once on malformed JSON, and verify quotes."""
+    """Run structured extraction (local Ollama or Adaption Labs), retry once on malformed JSON, and verify quotes."""
+    use_adaption = settings.llm_provider == "adaption"
+    active_model = settings.adaption_model if use_adaption else settings.ollama_model
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=settings.ollama_timeout_seconds)
 
-    if owns_client:
+    if owns_client and not use_adaption:
         await _release_competing_model(
             client=client,
             settings=settings,
@@ -339,16 +453,28 @@ async def analyze_client_request(
         raw_output: RawExtractionOutput | None = None
         for attempt in range(2):
             try:
-                raw_output = await _call_ollama_once(
-                    client=client,
-                    settings=settings,
-                    request_text=request_text,
-                    retry_reason=last_validation_err if attempt > 0 else None,
-                )
+                if use_adaption:
+                    raw_output = await _call_adaption_once(
+                        client=client,
+                        settings=settings,
+                        request_text=request_text,
+                        retry_reason=last_validation_err if attempt > 0 else None,
+                    )
+                else:
+                    raw_output = await _call_ollama_once(
+                        client=client,
+                        settings=settings,
+                        request_text=request_text,
+                        retry_reason=last_validation_err if attempt > 0 else None,
+                    )
                 break
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 last_validation_err = str(exc)[:200]
-                logger.warning("Ollama response failed validation on attempt=%d err=%s", attempt + 1, type(exc).__name__)
+                logger.warning(
+                    "Analyzer response failed validation on attempt=%d err=%s",
+                    attempt + 1,
+                    type(exc).__name__,
+                )
 
         if raw_output is None:
             raise AnalyzerError(
@@ -359,11 +485,13 @@ async def analyze_client_request(
         response = verify_and_build_response(
             raw=raw_output,
             original_request=request_text,
-            model_used=settings.ollama_model,
+            model_used=active_model,
+            mode="cloud_api" if use_adaption else "ollama_live",
         )
         logger.info(
-            "Analysis complete model=%s confirmed=%d unclear=%d missing=%d settled=%d",
-            settings.ollama_model,
+            "Analysis complete provider=%s model=%s confirmed=%d unclear=%d missing=%d settled=%d",
+            settings.llm_provider,
+            active_model,
             len(response.confirmed_items),
             len(response.unclear_items),
             len(response.missing_items),

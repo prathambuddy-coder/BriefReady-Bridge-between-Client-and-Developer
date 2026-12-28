@@ -81,7 +81,7 @@ export interface ClientQuestion {
 }
 
 export interface BriefAnalysisResponse {
-  mode: "phase1_stub" | "ollama_live";
+  mode: "phase1_stub" | "ollama_live" | "cloud_api";
   model_used: string;
   original_request: string;
   confirmed_items: ConfirmedItem[];
@@ -119,7 +119,7 @@ export interface HealthResponse {
   status: "ok";
   service: string;
   version: string;
-  llm_mode: "local_ollama";
+  llm_mode: "local_ollama" | "adaption_api";
   ollama_base_url: string;
   ollama_model: string;
   rag_ollama_model: string;
