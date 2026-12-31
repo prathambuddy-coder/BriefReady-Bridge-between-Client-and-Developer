@@ -434,7 +434,7 @@ async def _synthesize_with_adaption(
     payload = {
         "model": settings.adaption_rag_model,
         "temperature": 0.1,
-        "max_tokens": 240,
+        "max_tokens": 360,
         "messages": [
             {"role": "system", "content": RAG_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},

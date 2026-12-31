@@ -33,7 +33,7 @@ class Settings:
         os.getenv("ALLOW_INSECURE_ADAPTION_URL", "").strip().lower() in {"1", "true", "yes"}
     )
     adaption_api_key: str = os.getenv("ADAPTION_API_KEY", "").strip()
-    adaption_model: str = os.getenv("ADAPTION_MODEL", "qwen3.5-397b").strip()
+    adaption_model: str = os.getenv("ADAPTION_MODEL", "qwen4-35b-a3b").strip()
     adaption_rag_model: str = os.getenv(
         "ADAPTION_RAG_MODEL", os.getenv("ADAPTION_MODEL", "gemma-4-26b-a4b-it")
     ).strip()

@@ -361,7 +361,7 @@ async def _call_adaption_once(
     body: dict[str, object] = {
         "model": settings.adaption_model,
         "temperature": 0.1,
-        "max_tokens": 1500,
+        "max_tokens": 4096,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": _build_user_prompt(request_text, retry_reason)},
