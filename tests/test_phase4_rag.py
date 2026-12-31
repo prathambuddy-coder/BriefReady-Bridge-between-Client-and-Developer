@@ -171,6 +171,97 @@ async def test_rag_gracefully_falls_back_to_extractive_answer_if_ollama_offline(
 
 
 @pytest.mark.asyncio
+async def test_rag_routes_greetings_to_live_llm_synthesis(real_help_index) -> None:
+    settings = config.get_settings()
+    captured_prompts: list[str] = []
+
+    def greeting_llm_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/chat":
+            payload = json.loads(req.content.decode("utf-8"))
+            captured_prompts.append(payload["messages"][-1]["content"])
+            return httpx.Response(
+                200,
+                json={"message": {"content": "I am doing great! What project are we reviewing today?"}},
+            )
+        return httpx.Response(200, json={"status": "ok"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(greeting_llm_handler)) as mock_client:
+        res = await answer_help_question(
+            question="hi",
+            current_view="workspace",
+            settings=settings,
+            index=real_help_index,
+            http_client=mock_client,
+            use_llm=True,
+        )
+
+    assert len(captured_prompts) == 1
+    assert "USER MESSAGE: hi" in captured_prompts[0]
+    assert res.answer == "I am doing great! What project are we reviewing today?"
+    assert res.grounded is False
+    assert res.sources == []
+
+
+@pytest.mark.asyncio
+async def test_rag_keeps_top_hit_when_score_floor_exceeds_matched_threshold() -> None:
+    from app.services.rag_help import HelpChunk
+
+    sample_chunk = HelpChunk(
+        doc_id="01-getting-started.md",
+        title="Getting Started",
+        section="Workflow",
+        source="01-getting-started.md — Workflow",
+        content="Step 1 lets you paste a client request.",
+    )
+
+    class _FixedScoreIndex:
+        embedder = object()  # Non-TFIDF embedder -> hit_floor is at least 0.20
+
+        def __init__(self, score: float) -> None:
+            self._score = score
+
+        def search(self, query: str, top_k: int = 3):
+            return [(sample_chunk, self._score)]
+
+    seen_prompts: list[str] = []
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/chat":
+            payload = json.loads(req.content.decode("utf-8"))
+            seen_prompts.append(payload["messages"][-1]["content"])
+            return httpx.Response(200, json={"message": {"content": "Synthetic answer."}})
+        return httpx.Response(200, json={"status": "ok"})
+
+    low_settings = config.Settings(rag_min_similarity=0.15)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)) as mock_client:
+        matched = await answer_help_question(
+            question="How does workflow start?",
+            current_view="workspace",
+            settings=low_settings,
+            index=_FixedScoreIndex(0.18),  # >= 0.15 (docs_matched=True) but < 0.20 (hit_floor)
+            http_client=mock_client,
+            use_llm=True,
+        )
+        unmatched = await answer_help_question(
+            question="How is the weather?",
+            current_view="workspace",
+            settings=low_settings,
+            index=_FixedScoreIndex(0.10),  # < 0.15 (docs_matched=False)
+            http_client=mock_client,
+            use_llm=True,
+        )
+
+    assert matched.grounded is True
+    assert matched.sources == ["01-getting-started.md — Workflow"]
+    assert "RETRIEVED DOCUMENTATION" in seen_prompts[0]
+    assert "Step 1 lets you paste a client request." in seen_prompts[0]
+
+    assert unmatched.grounded is False
+    assert unmatched.sources == []
+    assert "RETRIEVED DOCUMENTATION" not in seen_prompts[1]
+
+
+@pytest.mark.asyncio
 async def test_rag_handles_greetings_cleanly_without_prompt_leak(real_help_index) -> None:
     settings = config.get_settings()
     for greeting in ("hi", "Hello!", "what can you do?"):

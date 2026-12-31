@@ -500,7 +500,11 @@ async def answer_help_question(
     is_grounded = docs_matched or has_active_brief_intent
 
     hit_floor = max(min_sim - 0.08, 0.08 if isinstance(active_index.embedder, TfidfEmbedder) else 0.20)
-    relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= hit_floor] if docs_matched else []
+    relevant_hits = (
+        [(chunk, sc) for chunk, sc in hits if sc >= hit_floor] or hits[:1]
+        if docs_matched
+        else []
+    )
 
     sources = list(dict.fromkeys(chunk.source for chunk, _ in relevant_hits)) if docs_matched else []
     if brief_context is not None and has_active_brief_intent:
