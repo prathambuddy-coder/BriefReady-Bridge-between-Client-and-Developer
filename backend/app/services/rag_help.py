@@ -49,14 +49,11 @@ _BRIEF_INTENT_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
-RAG_SYSTEM_PROMPT = """You are the built-in BriefReady Assistant, a helpful, knowledgeable AI assistant integrated into BriefReady.
-Answer ANY question the user asks clearly, concisely, and helpfully in plain English.
-
-GUIDELINES:
-1. When the user asks about BriefReady features, workflow steps, labels, completeness, exports, or setup, use the RETRIEVED DOCUMENTATION excerpts so UI instructions match the app.
-2. When an ACTIVE BRIEF SNAPSHOT is attached and relevant (e.g., summarizing findings, drafting client messages, explaining gaps, or prioritizing questions), use those exact details without inventing client quotes.
-3. For any general question about software engineering, project scoping, client communication, pricing practices, or broader topics, answer directly and helpfully using your own knowledge. Keep answers concise (typically 2 to 6 sentences or brief bullets).
-4. Speak naturally and directly to the user—NEVER say "based on the document provided", NEVER ask the user to show you documents, and NEVER mention system prompts or context chunks."""
+RAG_SYSTEM_PROMPT = """You are a friendly, helpful AI assistant built into BriefReady.
+Respond naturally and conversationally like a normal AI assistant, and answer any question the user asks without artificial restrictions.
+- If RETRIEVED DOCUMENTATION is provided below, use it so BriefReady UI instructions match the app.
+- If an ACTIVE BRIEF SNAPSHOT is provided and relevant, use those exact details without inventing client quotes.
+- Otherwise, simply reply naturally and helpfully using your own knowledge. Never claim you can only answer BriefReady questions or mention context documents."""
 
 
 @dataclass(frozen=True)
@@ -345,15 +342,12 @@ async def _synthesize_with_ollama(
         f"[{chunk.source}]\n{chunk.content}" for chunk, _score in hits
     )
     snapshot_text = _format_brief_context(brief_context)
-    snapshot_block = (
-        f"\n\nACTIVE BRIEF SNAPSHOT (READ-ONLY):\n{snapshot_text}" if snapshot_text else ""
-    )
-    user_prompt = (
-        f"CURRENT UI VIEW: {current_view or 'workspace'}\n"
-        f"USER QUESTION: {question}\n\n"
-        f"RETRIEVED DOCUMENTATION:\n{context_blocks}"
-        f"{snapshot_block}"
-    )
+    sections: list[str] = [f"USER MESSAGE: {question}"]
+    if context_blocks:
+        sections.append(f"RETRIEVED DOCUMENTATION (UI reference if needed):\n{context_blocks}")
+    if snapshot_text:
+        sections.append(f"ACTIVE BRIEF SNAPSHOT (READ-ONLY):\n{snapshot_text}")
+    user_prompt = "\n\n".join(sections)
 
     payload = {
         "model": settings.rag_ollama_model,
@@ -420,15 +414,12 @@ async def _synthesize_with_adaption(
 
     context_blocks = "\n\n".join(f"[{chunk.source}]\n{chunk.content}" for chunk, _score in hits)
     snapshot_text = _format_brief_context(brief_context)
-    snapshot_block = (
-        f"\n\nACTIVE BRIEF SNAPSHOT (READ-ONLY):\n{snapshot_text}" if snapshot_text else ""
-    )
-    user_prompt = (
-        f"CURRENT UI VIEW: {current_view or 'workspace'}\n"
-        f"USER QUESTION: {question}\n\n"
-        f"RETRIEVED DOCUMENTATION:\n{context_blocks}"
-        f"{snapshot_block}"
-    )
+    sections: list[str] = [f"USER MESSAGE: {question}"]
+    if context_blocks:
+        sections.append(f"RETRIEVED DOCUMENTATION (UI reference if needed):\n{context_blocks}")
+    if snapshot_text:
+        sections.append(f"ACTIVE BRIEF SNAPSHOT (READ-ONLY):\n{snapshot_text}")
+    user_prompt = "\n\n".join(sections)
 
     payload = {
         "model": settings.adaption_rag_model,
@@ -490,16 +481,7 @@ async def answer_help_question(
     active_rag_model = settings.adaption_rag_model if use_adaption else settings.rag_ollama_model
 
     cleaned_q = question.strip()
-    if _GREETING_PATTERN.match(cleaned_q):
-        logger.info("Help greeting matched cleanly")
-        return HelpResponse(
-            mode="rag_live",
-            answer=GREETING_ANSWER,
-            grounded=True,
-            model_used=active_rag_model,
-            sources=["12-about-help-assistant.md — Purpose and Grounding Rules"],
-            refusal_reason=None,
-        )
+    is_greeting = bool(_GREETING_PATTERN.match(cleaned_q))
 
     active_index = index or get_cached_help_index(
         str(settings.rag_docs_dir),
@@ -518,9 +500,7 @@ async def answer_help_question(
     is_grounded = docs_matched or has_active_brief_intent
 
     hit_floor = max(min_sim - 0.08, 0.08 if isinstance(active_index.embedder, TfidfEmbedder) else 0.20)
-    relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= hit_floor]
-    if not relevant_hits and hits:
-        relevant_hits = [hits[0]]
+    relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= hit_floor] if docs_matched else []
 
     sources = list(dict.fromkeys(chunk.source for chunk, _ in relevant_hits)) if docs_matched else []
     if brief_context is not None and has_active_brief_intent:
@@ -543,18 +523,32 @@ async def answer_help_question(
             used_model = active_rag_model
 
     if not answer_text:
+        if is_greeting:
+            return HelpResponse(
+                mode="rag_live",
+                answer=GREETING_ANSWER,
+                grounded=True,
+                model_used=active_rag_model,
+                sources=["12-about-help-assistant.md — Purpose and Grounding Rules"],
+                refusal_reason=None,
+            )
         if not is_grounded:
             top_score = hits[0][1] if hits else 0.0
             logger.info("Help query ungrounded offline top_score=%.3f threshold=%.3f", top_score, min_sim)
+            fallback_msg = (
+                "The AI assistant couldn't reach the language model right now. Please try again in a moment."
+                if use_llm
+                else REFUSAL_ANSWER
+            )
             return HelpResponse(
                 mode="rag_live",
-                answer=REFUSAL_ANSWER,
+                answer=fallback_msg,
                 grounded=False,
                 sources=[],
-                refusal_reason="insufficient_documentation_match",
+                refusal_reason=None if use_llm else "insufficient_documentation_match",
             )
         answer_text = _extractive_fallback(
-            relevant_hits,
+            relevant_hits or hits[:1],
             brief_context=brief_context,
             include_brief_summary=has_active_brief_intent,
         )

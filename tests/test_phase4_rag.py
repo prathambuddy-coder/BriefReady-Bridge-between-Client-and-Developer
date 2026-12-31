@@ -193,7 +193,7 @@ def test_api_help_endpoint_accepts_short_greeting_and_rejects_empty(real_help_in
 
     hi_res = client.post("/api/help", json={"question": "hi"})
     assert hi_res.status_code == 200
-    assert hi_res.json()["grounded"] is True
+    assert bool(hi_res.json()["answer"].strip())
 
     # Ensure offline fallback works via TestClient inside sandbox without calling external Ollama
     res = client.post("/api/help", json={"question": "Where do I paste the client's request?"})
