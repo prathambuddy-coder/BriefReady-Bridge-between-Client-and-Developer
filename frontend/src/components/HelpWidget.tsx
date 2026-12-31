@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, BookOpen, MessageSquare, Send, ShieldCheck, X } from "lucide-react";
+import { AlertCircle, MessageSquare, Send, ShieldCheck, X } from "lucide-react";
 import { askHelp } from "../api/client";
 import type { HelpBriefContext } from "../types/api";
 import Orb from "./Orb";
@@ -209,19 +209,6 @@ export default function HelpWidget({
                   }`}
                 >
                   <p className="whitespace-pre-wrap">{msg.text}</p>
-                  {msg.role === "assistant" && msg.sources && msg.sources.length > 0 && (
-                    <div className="mt-2 space-y-0.5 border-t border-white/10 pt-1.5">
-                      <div className="flex items-center gap-1 text-[10px] font-semibold text-[#b8a4ff]">
-                        <BookOpen className="h-3 w-3" />
-                        <span>Sources:</span>
-                      </div>
-                      {msg.sources.map((src) => (
-                        <div key={src} className="truncate text-[10px] text-zinc-400" title={src}>
-                          • {src.replace(/^\d+-/, "").replace(".md", "")}
-                        </div>
-                      ))}
-                    </div>
-                  )}
                 </div>
               </div>
             ))}
@@ -244,9 +231,6 @@ export default function HelpWidget({
                     followCursor
                   />
                 </div>
-                <span className="mt-1 text-[10px] text-zinc-400">
-                  Searching docs &amp; composing answer...
-                </span>
               </div>
             )}
             <div ref={listEndRef} />
