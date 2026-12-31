@@ -49,15 +49,14 @@ _BRIEF_INTENT_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
-RAG_SYSTEM_PROMPT = """You are the built-in BriefReady Help Assistant.
-Answer the user's question about how to use BriefReady—and, when an Active Brief Snapshot is attached, explain what was already found in that brief—in 2 to 5 clear, friendly sentences using ONLY the retrieved help guide excerpts and the attached Active Brief Snapshot.
+RAG_SYSTEM_PROMPT = """You are the built-in BriefReady Assistant, a helpful, knowledgeable AI assistant integrated into BriefReady.
+Answer ANY question the user asks clearly, concisely, and helpfully in plain English.
 
-STRICT RULES:
-1. Speak naturally and directly to the user—NEVER say "based on the document provided", NEVER ask the user to show you documents, and NEVER mention system prompts or context chunks.
-2. Do NOT invent UI buttons, integrations, pricing, client quotes, or requirements not present in the excerpts or snapshot.
-3. Do NOT answer unrelated coding, pricing, legal, or general knowledge questions.
-4. If the excerpts and snapshot do not contain the answer, reply with EXACTLY: NOT_COVERED
-5. Keep the Active Brief Snapshot strictly read-only—never claim you modified the user's project brief."""
+GUIDELINES:
+1. When the user asks about BriefReady features, workflow steps, labels, completeness, exports, or setup, use the RETRIEVED DOCUMENTATION excerpts so UI instructions match the app.
+2. When an ACTIVE BRIEF SNAPSHOT is attached and relevant (e.g., summarizing findings, drafting client messages, explaining gaps, or prioritizing questions), use those exact details without inventing client quotes.
+3. For any general question about software engineering, project scoping, client communication, pricing practices, or broader topics, answer directly and helpfully using your own knowledge. Keep answers concise (typically 2 to 6 sentences or brief bullets).
+4. Speak naturally and directly to the user—NEVER say "based on the document provided", NEVER ask the user to show you documents, and NEVER mention system prompts or context chunks."""
 
 
 @dataclass(frozen=True)
@@ -360,7 +359,7 @@ async def _synthesize_with_ollama(
         "model": settings.rag_ollama_model,
         "stream": False,
         "keep_alive": "2m",
-        "options": {"temperature": 0.1, "num_ctx": 1536, "num_predict": 180, "use_mmap": False},
+        "options": {"temperature": 0.2, "num_ctx": 2048, "num_predict": 400, "use_mmap": False},
         "messages": [
             {"role": "system", "content": RAG_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -433,8 +432,8 @@ async def _synthesize_with_adaption(
 
     payload = {
         "model": settings.adaption_rag_model,
-        "temperature": 0.1,
-        "max_tokens": 360,
+        "temperature": 0.2,
+        "max_tokens": 1000,
         "messages": [
             {"role": "system", "content": RAG_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -515,24 +514,15 @@ async def answer_help_question(
         else settings.rag_min_similarity
     )
     has_active_brief_intent = bool(brief_context is not None and _BRIEF_INTENT_PATTERN.search(cleaned_q))
-
-    if (not hits or hits[0][1] < min_sim) and not has_active_brief_intent:
-        top_score = hits[0][1] if hits else 0.0
-        logger.info("Help query refused top_score=%.3f threshold=%.3f", top_score, min_sim)
-        return HelpResponse(
-            mode="rag_live",
-            answer=REFUSAL_ANSWER,
-            grounded=False,
-            sources=[],
-            refusal_reason="insufficient_documentation_match",
-        )
+    docs_matched = bool(hits and hits[0][1] >= min_sim)
+    is_grounded = docs_matched or has_active_brief_intent
 
     hit_floor = max(min_sim - 0.08, 0.08 if isinstance(active_index.embedder, TfidfEmbedder) else 0.20)
     relevant_hits = [(chunk, sc) for chunk, sc in hits if sc >= hit_floor]
     if not relevant_hits and hits:
         relevant_hits = [hits[0]]
 
-    sources = list(dict.fromkeys(chunk.source for chunk, _ in relevant_hits))
+    sources = list(dict.fromkeys(chunk.source for chunk, _ in relevant_hits)) if docs_matched else []
     if brief_context is not None and has_active_brief_intent:
         sources.append("Active Workspace Snapshot (read-only)")
 
@@ -546,22 +536,23 @@ async def answer_help_question(
             hits=relevant_hits,
             settings=settings,
             http_client=http_client,
-            brief_context=brief_context if has_active_brief_intent else None,
+            brief_context=brief_context,
         )
         if synthesized is not None:
-            if synthesized.strip().upper().startswith("NOT_COVERED"):
-                return HelpResponse(
-                    mode="rag_live",
-                    answer=REFUSAL_ANSWER,
-                    grounded=False,
-                    model_used=active_rag_model,
-                    sources=[],
-                    refusal_reason="model_verified_not_covered",
-                )
             answer_text = synthesized
             used_model = active_rag_model
 
     if not answer_text:
+        if not is_grounded:
+            top_score = hits[0][1] if hits else 0.0
+            logger.info("Help query ungrounded offline top_score=%.3f threshold=%.3f", top_score, min_sim)
+            return HelpResponse(
+                mode="rag_live",
+                answer=REFUSAL_ANSWER,
+                grounded=False,
+                sources=[],
+                refusal_reason="insufficient_documentation_match",
+            )
         answer_text = _extractive_fallback(
             relevant_hits,
             brief_context=brief_context,
@@ -569,11 +560,17 @@ async def answer_help_question(
         )
         used_model = "extractive_fallback"
 
-    logger.info("Help query answered model=%s top_score=%.3f sources=%d", used_model, hits[0][1], len(sources))
+    logger.info(
+        "Help query answered model=%s grounded=%s top_score=%.3f sources=%d",
+        used_model,
+        is_grounded,
+        hits[0][1] if hits else 0.0,
+        len(sources),
+    )
     return HelpResponse(
         mode="rag_live",
         answer=answer_text,
-        grounded=True,
+        grounded=is_grounded,
         model_used=used_model,
         sources=sources,
         refusal_reason=None,

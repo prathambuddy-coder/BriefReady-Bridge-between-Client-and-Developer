@@ -128,20 +128,25 @@ async def test_rag_synthesizes_grounded_answer_and_handles_not_covered(real_help
     assert len(res_ok.sources) >= 1
     assert "Unclear" in res_ok.answer
 
-    def not_covered_handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"message": {"content": "NOT_COVERED"}})
+    def general_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"message": {"content": "Confirmed items stay scoped locally without syncing to Jira unless exported manually."}},
+        )
 
-    low_thresh = config.Settings(rag_min_similarity=0.10)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(not_covered_handler)) as mock_client:
-        res_refused = await answer_help_question(
+    low_thresh = config.Settings(rag_min_similarity=0.95)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(general_handler)) as mock_client:
+        res_general = await answer_help_question(
             question="How does Confirmed work with Jira sync?",
             current_view="workspace",
             settings=low_thresh,
             index=real_help_index,
             http_client=mock_client,
         )
-    assert res_refused.grounded is False
-    assert res_refused.refusal_reason == "model_verified_not_covered"
+    assert res_general.grounded is False
+    assert res_general.sources == []
+    assert res_general.refusal_reason is None
+    assert "Jira" in res_general.answer
 
 
 @pytest.mark.asyncio

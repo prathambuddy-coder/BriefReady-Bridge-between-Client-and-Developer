@@ -44,7 +44,7 @@ export default function HelpWidget({
     {
       id: "welcome",
       role: "assistant",
-      text: "Hi! I'm BriefReady Assistant. Ask me how any workflow step works, or ask what needs clarification in your currently open brief.",
+      text: "Hi! I'm BriefReady Assistant. Ask me anything about BriefReady, your open brief, or any project question.",
       grounded: true,
       sources: [],
     },
@@ -146,7 +146,7 @@ export default function HelpWidget({
               <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-zinc-400">
                 <span className="inline-flex items-center gap-1">
                   <ShieldCheck className="h-3 w-3 text-[#9478FF]" />
-                  Doc-grounded
+                  BriefReady + General AI
                 </span>
                 {briefContext && (
                   <span className="rounded-full border border-[#9478FF]/30 bg-[#9478FF]/10 px-2 py-0.5 text-[9px] font-medium text-[#d2c5ff]">
@@ -205,8 +205,6 @@ export default function HelpWidget({
                       ? "rounded-br-sm bg-[#9478FF] font-medium text-black"
                       : msg.isError
                       ? "rounded-bl-sm border border-rose-500/35 bg-rose-500/10 text-rose-200"
-                      : msg.grounded === false
-                      ? "rounded-bl-sm border border-amber-500/35 bg-amber-500/10 text-amber-100"
                       : "rounded-bl-sm border border-white/[0.08] bg-[#151515] text-zinc-100"
                   }`}
                 >

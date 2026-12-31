@@ -177,9 +177,22 @@ def test_tfidf_rag_index_and_adaption_synthesis_with_refusal() -> None:
             http_client=client,
         )
     )
+    offline_out_of_scope = asyncio.run(
+        answer_help_question(
+            question="What is the live temperature in Antarctica today?",
+            current_view="dashboard",
+            settings=settings,
+            index=index,
+            use_llm=False,
+        )
+    )
     asyncio.run(client.aclose())
     assert out_of_scope.grounded is False
-    assert out_of_scope.answer == REFUSAL_ANSWER
+    assert out_of_scope.sources == []
+    assert out_of_scope.refusal_reason is None
+    assert "Step 1" in out_of_scope.answer
+    assert offline_out_of_scope.grounded is False
+    assert offline_out_of_scope.answer == REFUSAL_ANSWER
 
 
 def test_health_endpoint_reports_adaption_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
